@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Rocas Espaciales</title>
-<meta name="claude:search" content="Juego arcade de disparos espaciales en un lienzo de 800x600. Pilotas una nave vectorial con inercia, destruyes rocas que se parten en pedazos más pequeños y esquivas platillos enemigos. Gráficos de líneas brillantes sobre fondo negro estrellado, con sonido sintetizado. Estilo clásico de shooter de asteroides.">
+<meta name="claude:search" content="Juego arcade de disparos espaciales en un lienzo de 800x600. Pilotas una nave vectorial con inercia, destruyes rocas que se parten en pedazos más pequeños (algunas explosivas, blindadas o cazadoras) y esquivas platillos enemigos. Potenciadores de escudo, disparo triple, disparo rápido y bomba; multiplicador de combo; un jefe, la Roca Nodriza, cada 5 niveles. Gráficos de líneas brillantes sobre fondo negro estrellado, con sonido sintetizado. Estilo clásico de shooter de asteroides.">
 
 <style>
   html, body { margin: 0; height: 100%; background: #000000; }
@@ -33,6 +33,30 @@
   const ROCK_SIZES = { 3: 48, 2: 26, 1: 14 };
   const ROCK_SCORE = { 3: 20, 2: 50, 1: 100 };
   const EXTRA_LIFE_EVERY = 10000;
+  // Combo
+  const COMBO_WINDOW = 2.5;           // s sin acertar antes de perder el combo
+  const COMBO_MAX = 5;                // multiplicador máximo
+  // Rocas especiales
+  const EXPLOSION_RADIUS = 90;        // alcance de una roca explosiva, desde su borde
+  const ARMOR_HP = 3;                 // impactos que aguanta una roca blindada
+  const HUNTER_ACCEL = 35;            // px/s² de una roca cazadora hacia la nave
+  // Potenciadores
+  const POWERUP_CHANCE = 0.08;        // probabilidad de soltar cápsula (×2 en rocas especiales)
+  const POWERUP_LIFE = 10;            // s que dura una cápsula sin recoger
+  const SHIELD_TIME = 15, TRIPLE_TIME = 8, RAPID_TIME = 8;
+  const RAPID_COOLDOWN = 0.07;
+  const BOMB_RADIUS = 220;
+  // Jefe
+  const BOSS_EVERY = 5;               // un jefe cada N niveles
+  const BOSS_RADIUS = 80;
+  const BOSS_SPEED = 40;
+  const BOSS_SCORE = 5000;
+
+  // Depuración: ?nivel=N empieza la partida en ese nivel
+  const START_LEVEL = (() => {
+    const n = parseInt(new URLSearchParams(location.search).get('nivel'), 10);
+    return n > 0 ? n : 1;
+  })();
 
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
@@ -90,6 +114,13 @@
     life() { [660, 880, 1320].forEach((f, i) => setTimeout(() => this.tone(f, 0.12, 'triangle', 0.08), i * 110)); },
     hyper() { this.tone(200, 0.3, 'sine', 0.08, 1200); },
     beat(high) { this.tone(high ? 110 : 90, 0.08, 'square', 0.07); },
+    combo(mult) { this.tone(440 * (1 + mult * 0.25), 0.12, 'triangle', 0.06, 300); },
+    clink() { this.tone(1800, 0.06, 'square', 0.04, -600); this.tone(2600, 0.05, 'triangle', 0.03); },
+    blast() { this.noise(0.7, 0.35, 900); this.tone(90, 0.5, 'sawtooth', 0.06, -50); },
+    pickup() { [523, 784, 1047].forEach((f, i) => setTimeout(() => this.tone(f, 0.1, 'triangle', 0.07), i * 60)); },
+    shieldDown() { this.tone(1200, 0.25, 'sine', 0.07, -900); },
+    bossHit() { this.tone(70, 0.1, 'square', 0.07); },
+    alarm() { [0, 1, 2].forEach(i => setTimeout(() => this.tone(600, 0.18, 'sawtooth', 0.05, -250), i * 300)); },
     thrust(on) {
       if (!this.ctx || this.muted) on = false;
       if (on && !this.thrustNode) {
@@ -111,47 +142,88 @@
 
   // ===== Utilidades =====
   const rand = (a, b) => a + Math.random() * (b - a);
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)];
   const wrap = o => {
     if (o.x < -o.r) o.x += W + o.r * 2; else if (o.x > W + o.r) o.x -= W + o.r * 2;
     if (o.y < -o.r) o.y += H + o.r * 2; else if (o.y > H + o.r) o.y -= H + o.r * 2;
   };
   const dist2 = (a, b) => { const dx = a.x - b.x, dy = a.y - b.y; return dx * dx + dy * dy; };
   const hit = (a, b) => dist2(a, b) < (a.r + b.r) * (a.r + b.r);
+  const near = (a, b, d) => dist2(a, b) < d * d;
 
   // ===== Estado =====
   let state = 'title'; // title | playing | paused | gameover
-  let ship, bullets, rocks, particles, ufo, ufoBullets;
+  let ship, bullets, rocks, particles, ufo, ufoBullets, powerups, shockwaves, blasts, boss;
   let score, lives, level, nextLifeAt, respawnTimer, levelTimer, ufoTimer, beatTimer, beatHigh;
+  let combo = 0, comboTimer = 0;
   let best = 0; try { best = Number(localStorage.getItem('rocas-best') || 0); } catch (e) {}
 
   function newShip() {
     return { x: W / 2, y: H / 2, vx: 0, vy: 0, a: -Math.PI / 2, r: SHIP_SIZE * 0.8,
-             thrusting: false, invuln: INVULN_TIME, cooldown: 0, alive: true };
+             thrusting: false, invuln: INVULN_TIME, cooldown: 0, alive: true,
+             shield: 0, triple: 0, rapid: 0 };
   }
 
-  function makeRock(size, x, y) {
+  function makeRock(size, x, y, kind = 'normal') {
     const r = ROCK_SIZES[size];
     const n = 10 + Math.floor(Math.random() * 4);
     const shape = [];
     for (let i = 0; i < n; i++) shape.push(rand(0.72, 1.12));
-    const speed = rand(30, 70) * (1 + (3 - size) * 0.45) * (1 + level * 0.06);
+    let speed = rand(30, 70) * (1 + (3 - size) * 0.45) * (1 + level * 0.06);
+    if (kind === 'cazadora') speed *= 0.7;
     const dir = rand(0, Math.PI * 2);
     return { x, y, vx: Math.cos(dir) * speed, vy: Math.sin(dir) * speed, r, size, shape,
-             a: rand(0, Math.PI * 2), spin: rand(-1.2, 1.2) };
+             a: rand(0, Math.PI * 2), spin: rand(-1.2, 1.2), kind,
+             hp: kind === 'blindada' ? ARMOR_HP : 1, flash: 0, top: Math.max(speed, 70) * 1.3 };
+  }
+
+  // Punto alejado de la nave (para que nada aparezca encima)
+  function farPoint(minDist) {
+    let x, y;
+    do { x = rand(0, W); y = rand(0, H); } while (Math.hypot(x - ship.x, y - ship.y) < minDist);
+    return { x, y };
+  }
+
+  // Elige el tipo de una roca grande según el nivel
+  function randomKind() {
+    const pool = [];
+    if (level >= 3) pool.push('explosiva');
+    if (level >= 4) pool.push('blindada');
+    if (level >= 6) pool.push('cazadora');
+    if (!pool.length) return 'normal';
+    const chance = Math.min(0.4, 0.12 + (level - 3) * 0.05);
+    return Math.random() < chance ? pick(pool) : 'normal';
   }
 
   function spawnWave() {
+    if (level % BOSS_EVERY === 0) {
+      spawnBoss();
+      for (let i = 0; i < 2; i++) { const p = farPoint(170); rocks.push(makeRock(2, p.x, p.y)); }
+      return;
+    }
     const count = Math.min(3 + level, 11);
     for (let i = 0; i < count; i++) {
-      let x, y;
-      do { x = rand(0, W); y = rand(0, H); } while (Math.hypot(x - ship.x, y - ship.y) < 170);
-      rocks.push(makeRock(3, x, y));
+      const p = farPoint(170);
+      rocks.push(makeRock(3, p.x, p.y, randomKind()));
     }
   }
 
+  function spawnBoss() {
+    const n = 18, shape = [];
+    for (let i = 0; i < n; i++) shape.push(rand(0.82, 1.08));
+    const p = farPoint(260), dir = rand(0, Math.PI * 2);
+    const hp = 30 + level * 2;
+    boss = { x: p.x, y: p.y, vx: Math.cos(dir) * BOSS_SPEED, vy: Math.sin(dir) * BOSS_SPEED,
+             r: BOSS_RADIUS, a: 0, spin: rand(-0.3, 0.3), shape, hp, maxHp: hp,
+             fireT: 2.5, spawnT: 5, flash: 0 };
+    audio.alarm();
+  }
+
   function startGame() {
-    score = 0; lives = 3; level = 1; nextLifeAt = EXTRA_LIFE_EVERY;
+    score = 0; lives = 3; level = START_LEVEL; nextLifeAt = EXTRA_LIFE_EVERY;
     ship = newShip(); bullets = []; rocks = []; particles = []; ufo = null; ufoBullets = [];
+    powerups = []; shockwaves = []; blasts = []; boss = null;
+    combo = 0; comboTimer = 0;
     respawnTimer = 0; levelTimer = 0; ufoTimer = rand(18, 28); beatTimer = 0; beatHigh = false;
     spawnWave();
     state = 'playing';
@@ -162,11 +234,26 @@
     if (score >= nextLifeAt) { lives++; nextLifeAt += EXTRA_LIFE_EVERY; audio.life(); }
   }
 
+  // ===== Combo =====
+  const comboMult = () => Math.min(1 + Math.floor(combo / 5), COMBO_MAX);
+  // Baja conseguida por el jugador: cuenta para el combo y aplica el multiplicador
+  function addKill(points) {
+    const prev = comboMult();
+    combo++; comboTimer = COMBO_WINDOW;
+    const m = comboMult();
+    if (m > prev) audio.combo(m);
+    addScore(points * m);
+  }
+
   function explode(x, y, count, color = '#fff', speed = 140) {
     for (let i = 0; i < count; i++) {
       const a = rand(0, Math.PI * 2), s = rand(20, speed);
       particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: rand(0.4, 1.0), max: 1, color });
     }
+  }
+
+  function shockwave(x, y, max, color, dur = 0.45) {
+    shockwaves.push({ x, y, max, color, t: 0, dur });
   }
 
   function shipDebris() {
@@ -178,12 +265,48 @@
     }
   }
 
-  function splitRock(i) {
-    const rk = rocks[i];
-    rocks.splice(i, 1);
-    explode(rk.x, rk.y, 6 + rk.size * 5, ROCK_COLORS[rk.size].stroke);
-    audio.boom(rk.size);
-    if (rk.size > 1) for (let k = 0; k < 2; k++) rocks.push(makeRock(rk.size - 1, rk.x, rk.y));
+  const rockColor = r => r.kind === 'normal' ? ROCK_COLORS[r.size] : KIND_COLORS[r.kind];
+
+  // Destruye una roca (y, si es explosiva, las de alrededor en cadena).
+  // award: addKill, addScore o null (sin puntos)
+  function destroyRock(first, award) {
+    const queue = [first];
+    while (queue.length) {
+      const rk = queue.shift();
+      const i = rocks.indexOf(rk);
+      if (i < 0) continue;
+      rocks.splice(i, 1);
+      explode(rk.x, rk.y, 6 + rk.size * 5, rockColor(rk).stroke);
+      audio.boom(rk.size);
+      if (award) {
+        award(ROCK_SCORE[rk.size]);
+        const chance = POWERUP_CHANCE * (rk.kind === 'normal' ? 1 : 2);
+        if (Math.random() < chance) dropPowerup(rk.x, rk.y);
+      }
+      if (rk.kind === 'explosiva') {
+        // detona entera: no se parte, arrasa lo que tenga cerca
+        explode(rk.x, rk.y, 40, '#ff3', 260);
+        shockwave(rk.x, rk.y, rk.r + EXPLOSION_RADIUS, '#f84');
+        audio.blast();
+        rocks.forEach(o => {
+          if (!queue.includes(o) && near(rk, o, rk.r + EXPLOSION_RADIUS + o.r)) queue.push(o);
+        });
+      } else if (rk.size > 1) {
+        const childKind = rk.kind === 'cazadora' ? 'cazadora' : 'normal';
+        for (let k = 0; k < 2; k++) rocks.push(makeRock(rk.size - 1, rk.x, rk.y, childKind));
+      }
+    }
+  }
+
+  // Impacto de bala en una roca: las blindadas aguantan varios
+  function shootRock(rk) {
+    if (rk.kind === 'blindada' && rk.hp > 1) {
+      rk.hp--; rk.flash = 0.12;
+      explode(rk.x, rk.y, 5, '#dde', 80);
+      audio.clink();
+    } else {
+      destroyRock(rk, addKill);
+    }
   }
 
   function killShip() {
@@ -195,6 +318,18 @@
     explode(ship.x, ship.y, 25, '#9cf', 180);
     lives--;
     respawnTimer = 2;
+    combo = 0; comboTimer = 0;
+  }
+
+  // La nave recibe un golpe: el escudo lo absorbe si está activo
+  function shipHit() {
+    if (ship.shield > 0) {
+      ship.shield = 0; ship.invuln = 1;
+      explode(ship.x, ship.y, 20, '#4ff', 160);
+      audio.shieldDown();
+      return;
+    }
+    killShip();
   }
 
   function spawnUfo() {
@@ -204,13 +339,79 @@
             vy: 0, r: small ? 10 : 18, small, fireT: 1, turnT: rand(1, 2), sound: 0 };
   }
 
+  function killUfo(scored) {
+    if (scored) addKill(ufo.small ? 1000 : 200);
+    explode(ufo.x, ufo.y, 30, '#f6c', 200); audio.boom(3);
+    ufo = null; ufoTimer = rand(15, 25);
+  }
+
+  // ===== Potenciadores =====
+  const POWERUPS = {
+    escudo: { letter: 'E', color: '#4ff' },
+    triple: { letter: 'T', color: '#ff4' },
+    rapido: { letter: 'R', color: '#fa4' },
+    bomba:  { letter: 'B', color: '#fff' },
+  };
+
+  function dropPowerup(x, y) {
+    const a = rand(0, Math.PI * 2), s = rand(15, 35);
+    powerups.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, r: 10,
+                    type: pick(Object.keys(POWERUPS)), life: POWERUP_LIFE });
+  }
+
+  function applyPowerup(type) {
+    audio.pickup();
+    if (type === 'escudo') ship.shield = SHIELD_TIME;
+    else if (type === 'triple') ship.triple = TRIPLE_TIME;
+    else if (type === 'rapido') ship.rapid = RAPID_TIME;
+    else if (type === 'bomba') detonate(ship.x, ship.y);
+  }
+
+  // Bomba: onda expansiva que arrasa todo lo cercano
+  function detonate(x, y) {
+    const c = { x, y };
+    shockwave(x, y, BOMB_RADIUS, '#fff', 0.5);
+    explode(x, y, 50, '#fff', 300);
+    audio.blast();
+    rocks.filter(r => near(c, r, BOMB_RADIUS + r.r)).forEach(r => destroyRock(r, addKill));
+    if (ufo && near(c, ufo, BOMB_RADIUS + ufo.r)) killUfo(true);
+    if (boss && near(c, boss, BOMB_RADIUS + boss.r)) damageBoss(5);
+  }
+
+  // ===== Jefe =====
+  function damageBoss(n) {
+    boss.hp -= n; boss.flash = 0.1;
+    audio.bossHit();
+    if (boss.hp <= 0) killBoss();
+  }
+
+  function killBoss() {
+    addKill(BOSS_SCORE);
+    dropPowerup(boss.x, boss.y);
+    // explosión en varias fases
+    for (let k = 0; k < 6; k++) {
+      blasts.push({ t: k * 0.18, x: boss.x + rand(-50, 50), y: boss.y + rand(-50, 50) });
+    }
+    shockwave(boss.x, boss.y, 260, '#f84', 0.8);
+    explode(boss.x, boss.y, 60, '#e0863a', 260);
+    audio.blast();
+    boss = null;
+  }
+
+  function moveBoss(dt) {
+    boss.x += boss.vx * dt; boss.y += boss.vy * dt; boss.a += boss.spin * dt;
+    boss.flash = Math.max(0, boss.flash - dt);
+    wrap(boss);
+  }
+
   // ===== Actualización =====
   function update(dt) {
     if (state === 'title' || state === 'gameover') {
       if (wasPressed('Enter') || wasPressed('Space')) startGame();
       // las rocas siguen flotando de fondo
       rocks.forEach(r => { r.x += r.vx * dt; r.y += r.vy * dt; r.a += r.spin * dt; wrap(r); });
-      updateParticles(dt);
+      if (boss) moveBoss(dt);
+      updateEffects(dt);
       return;
     }
     if (wasPressed('KeyP')) { state = state === 'paused' ? 'playing' : 'paused'; audio.thrust(false); }
@@ -240,13 +441,21 @@
       ship.x += ship.vx * dt; ship.y += ship.vy * dt;
       wrap(ship);
       ship.invuln = Math.max(0, ship.invuln - dt);
+      ship.shield = Math.max(0, ship.shield - dt);
+      ship.triple = Math.max(0, ship.triple - dt);
+      ship.rapid = Math.max(0, ship.rapid - dt);
       ship.cooldown -= dt;
 
-      if ((keys.Space) && ship.cooldown <= 0 && bullets.length < MAX_BULLETS) {
-        bullets.push({ x: ship.x + Math.cos(ship.a) * SHIP_SIZE, y: ship.y + Math.sin(ship.a) * SHIP_SIZE,
-                       vx: Math.cos(ship.a) * BULLET_SPEED + ship.vx, vy: Math.sin(ship.a) * BULLET_SPEED + ship.vy,
-                       r: 2, life: BULLET_LIFE });
-        ship.cooldown = FIRE_COOLDOWN;
+      const maxBullets = MAX_BULLETS * (ship.triple > 0 ? 3 : 1) * (ship.rapid > 0 ? 2 : 1);
+      if (keys.Space && ship.cooldown <= 0 && bullets.length < maxBullets) {
+        const spread = ship.triple > 0 ? [-0.2, 0, 0.2] : [0];
+        spread.forEach(off => {
+          const a = ship.a + off;
+          bullets.push({ x: ship.x + Math.cos(a) * SHIP_SIZE, y: ship.y + Math.sin(a) * SHIP_SIZE,
+                         vx: Math.cos(a) * BULLET_SPEED + ship.vx, vy: Math.sin(a) * BULLET_SPEED + ship.vy,
+                         r: 2, life: BULLET_LIFE });
+        });
+        ship.cooldown = ship.rapid > 0 ? RAPID_COOLDOWN : FIRE_COOLDOWN;
         audio.shoot();
       }
       if (wasPressed('ShiftLeft') || wasPressed('ShiftRight') || wasPressed('ArrowDown') || wasPressed('KeyS')) {
@@ -265,10 +474,13 @@
         } else {
           // Reaparecer sólo si el centro está despejado
           const probe = { x: W / 2, y: H / 2, r: 80 };
-          if (!rocks.some(r => hit(probe, r))) ship = newShip();
+          if (!rocks.some(r => hit(probe, r)) && !(boss && hit(probe, boss))) ship = newShip();
         }
       }
     }
+
+    // --- Combo ---
+    if (comboTimer > 0) { comboTimer -= dt; if (comboTimer <= 0) combo = 0; }
 
     // --- Balas ---
     for (let i = bullets.length - 1; i >= 0; i--) {
@@ -278,11 +490,51 @@
     }
 
     // --- Rocas ---
-    rocks.forEach(r => { r.x += r.vx * dt; r.y += r.vy * dt; r.a += r.spin * dt; wrap(r); });
+    rocks.forEach(r => {
+      if (r.kind === 'cazadora' && ship.alive) {
+        // acelera hacia la nave por el camino más corto (teniendo en cuenta el wrap)
+        let dx = ship.x - r.x, dy = ship.y - r.y;
+        if (dx > W / 2) dx -= W; else if (dx < -W / 2) dx += W;
+        if (dy > H / 2) dy -= H; else if (dy < -H / 2) dy += H;
+        const d = Math.hypot(dx, dy) || 1;
+        r.vx += dx / d * HUNTER_ACCEL * dt; r.vy += dy / d * HUNTER_ACCEL * dt;
+        const s = Math.hypot(r.vx, r.vy);
+        if (s > r.top) { r.vx *= r.top / s; r.vy *= r.top / s; }
+      }
+      r.x += r.vx * dt; r.y += r.vy * dt; r.a += r.spin * dt;
+      r.flash = Math.max(0, r.flash - dt);
+      wrap(r);
+    });
+
+    // --- Jefe ---
+    if (boss) {
+      moveBoss(dt);
+      if (ship.alive) {
+        boss.fireT -= dt;
+        if (boss.fireT <= 0) {
+          const n = boss.hp < boss.maxHp / 2 ? 12 : 8;
+          const off = rand(0, Math.PI * 2);
+          for (let k = 0; k < n; k++) {
+            const a = off + (k / n) * Math.PI * 2;
+            ufoBullets.push({ x: boss.x + Math.cos(a) * boss.r * 0.9, y: boss.y + Math.sin(a) * boss.r * 0.9,
+                              vx: Math.cos(a) * 220, vy: Math.sin(a) * 220, r: 2.5, life: 1.8 });
+          }
+          audio.tone(160, 0.25, 'sawtooth', 0.06, -80);
+          boss.fireT = 2.2;
+        }
+        boss.spawnT -= dt;
+        if (boss.spawnT <= 0) {
+          const a = rand(0, Math.PI * 2);
+          rocks.push(makeRock(2, boss.x + Math.cos(a) * boss.r, boss.y + Math.sin(a) * boss.r,
+                              level >= 10 ? 'cazadora' : 'normal'));
+          boss.spawnT = 6;
+        }
+      }
+    }
 
     // --- OVNI ---
     ufoTimer -= dt;
-    if (!ufo && ufoTimer <= 0 && ship.alive) spawnUfo();
+    if (!ufo && !boss && ufoTimer <= 0 && ship.alive) spawnUfo();
     if (ufo) {
       ufo.x += ufo.vx * dt; ufo.y += ufo.vy * dt;
       ufo.turnT -= dt;
@@ -307,37 +559,49 @@
       if (b.life <= 0) ufoBullets.splice(i, 1);
     }
 
+    // --- Potenciadores ---
+    for (let i = powerups.length - 1; i >= 0; i--) {
+      const p = powerups[i];
+      p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; wrap(p);
+      if (p.life <= 0) powerups.splice(i, 1);
+      else if (ship.alive && hit(ship, p)) { powerups.splice(i, 1); applyPowerup(p.type); }
+    }
+
     // --- Colisiones ---
     for (let i = bullets.length - 1; i >= 0; i--) {
       const b = bullets[i];
       let used = false;
       for (let j = rocks.length - 1; j >= 0; j--) {
-        if (hit(b, rocks[j])) { addScore(ROCK_SCORE[rocks[j].size]); splitRock(j); used = true; break; }
+        if (hit(b, rocks[j])) { shootRock(rocks[j]); used = true; break; }
       }
-      if (!used && ufo && hit(b, ufo)) {
-        addScore(ufo.small ? 1000 : 200);
-        explode(ufo.x, ufo.y, 30, '#f6c', 200); audio.boom(3);
-        ufo = null; ufoTimer = rand(15, 25); used = true;
+      if (!used && ufo && hit(b, ufo)) { killUfo(true); used = true; }
+      if (!used && boss && hit(b, boss)) {
+        explode(b.x, b.y, 4, '#fff', 60);
+        damageBoss(1); used = true;
       }
       if (used) bullets.splice(i, 1);
     }
     if (ufo) {
       for (let j = rocks.length - 1; j >= 0; j--) {
-        if (hit(ufo, rocks[j])) {
-          explode(ufo.x, ufo.y, 30, '#f6c', 200); splitRock(j);
-          ufo = null; ufoTimer = rand(15, 25); break;
-        }
+        if (hit(ufo, rocks[j])) { destroyRock(rocks[j], null); killUfo(false); break; }
       }
     }
+    if (ufo && boss && hit(ufo, boss)) killUfo(false);
     if (ship.alive && ship.invuln <= 0) {
       for (let j = rocks.length - 1; j >= 0; j--) {
-        if (hit(ship, rocks[j])) { addScore(ROCK_SCORE[rocks[j].size]); splitRock(j); killShip(); break; }
+        if (hit(ship, rocks[j])) { destroyRock(rocks[j], addScore); shipHit(); break; }
       }
-      if (ship.alive && ufo && hit(ship, ufo)) {
-        explode(ufo.x, ufo.y, 30, '#f6c', 200); ufo = null; ufoTimer = rand(15, 25); killShip();
+      if (ship.alive && ship.invuln <= 0 && ufo && hit(ship, ufo)) { killUfo(false); shipHit(); }
+      for (let i = ufoBullets.length - 1; ship.alive && ship.invuln <= 0 && i >= 0; i--) {
+        if (hit(ship, ufoBullets[i])) { ufoBullets.splice(i, 1); shipHit(); }
       }
-      for (let i = ufoBullets.length - 1; ship.alive && i >= 0; i--) {
-        if (hit(ship, ufoBullets[i])) { ufoBullets.splice(i, 1); killShip(); }
+      if (ship.alive && ship.invuln <= 0 && boss && hit(ship, boss)) {
+        // rebota la nave hacia fuera del jefe
+        const a = Math.atan2(ship.y - boss.y, ship.x - boss.x);
+        ship.x = boss.x + Math.cos(a) * (boss.r + ship.r + 4);
+        ship.y = boss.y + Math.sin(a) * (boss.r + ship.r + 4);
+        ship.vx = Math.cos(a) * 250; ship.vy = Math.sin(a) * 250;
+        shipHit();
       }
     }
 
@@ -349,20 +613,34 @@
     }
 
     // --- Siguiente nivel ---
-    if (rocks.length === 0 && !ufo) {
+    if (rocks.length === 0 && !ufo && !boss) {
       levelTimer += dt;
       if (levelTimer > 2) { level++; levelTimer = 0; spawnWave(); }
     }
 
-    updateParticles(dt);
+    updateEffects(dt);
   }
 
-  function updateParticles(dt) {
+  // Partículas, ondas expansivas y explosiones retardadas
+  function updateEffects(dt) {
     for (let i = particles.length - 1; i >= 0; i--) {
       const p = particles[i];
       p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
       if (p.line) p.ang += p.spin * dt;
       if (p.life <= 0) particles.splice(i, 1);
+    }
+    for (let i = shockwaves.length - 1; i >= 0; i--) {
+      shockwaves[i].t += dt;
+      if (shockwaves[i].t >= shockwaves[i].dur) shockwaves.splice(i, 1);
+    }
+    for (let i = blasts.length - 1; i >= 0; i--) {
+      const b = blasts[i];
+      b.t -= dt;
+      if (b.t <= 0) {
+        explode(b.x, b.y, 30, pick(['#e0863a', '#ff3', '#f84']), 220);
+        audio.boom(3);
+        blasts.splice(i, 1);
+      }
     }
   }
 
@@ -394,22 +672,55 @@
     2: { stroke: '#c266ff', glow: '#a020ff' },
     1: { stroke: '#c266ff', glow: '#a020ff' },
   };
+  // Colores de las rocas especiales (por tipo, no por tamaño)
+  const KIND_COLORS = {
+    explosiva: { stroke: '#ff5533', glow: '#ffcc00' },
+    blindada:  { stroke: '#b8c4d0', glow: '#7f9cb8' },
+    cazadora:  { stroke: '#55ff77', glow: '#22cc44' },
+  };
 
-  function drawRock(r) {
-    ctx.save();
-    const c = ROCK_COLORS[r.size];
-    ctx.strokeStyle = c.stroke;
-    ctx.shadowColor = c.glow;
-    ctx.shadowBlur = 10;
-    ctx.translate(r.x, r.y); ctx.rotate(r.a);
+  function rockPath(shape, r) {
     ctx.beginPath();
-    const n = r.shape.length;
+    const n = shape.length;
     for (let i = 0; i < n; i++) {
-      const ang = (i / n) * Math.PI * 2, rr = r.r * r.shape[i];
+      const ang = (i / n) * Math.PI * 2, rr = r * shape[i];
       i ? ctx.lineTo(Math.cos(ang) * rr, Math.sin(ang) * rr) : ctx.moveTo(Math.cos(ang) * rr, Math.sin(ang) * rr);
     }
     ctx.closePath();
+  }
+
+  function drawRock(r) {
+    ctx.save();
+    const c = rockColor(r);
+    ctx.strokeStyle = r.flash > 0 ? '#fff' : c.stroke;
+    ctx.shadowColor = c.glow;
+    ctx.shadowBlur = r.kind === 'explosiva' ? 8 + 8 * Math.sin(performance.now() / 120) : 10;
+    ctx.translate(r.x, r.y); ctx.rotate(r.a);
+    rockPath(r.shape, r.r);
     ctx.stroke();
+    if (r.kind === 'blindada') { rockPath(r.shape, r.r * 0.72); ctx.stroke(); }
+    ctx.restore();
+  }
+
+  function drawBoss(b) {
+    ctx.save();
+    ctx.translate(b.x, b.y); ctx.rotate(b.a);
+    ctx.lineWidth = 2.4;
+    ctx.strokeStyle = b.flash > 0 ? '#fff' : '#e0863a';
+    ctx.shadowColor = '#ff5a1a';
+    ctx.shadowBlur = 16;
+    rockPath(b.shape, b.r);
+    ctx.stroke();
+    ctx.lineWidth = 1.4;
+    rockPath(b.shape, b.r * 0.6);
+    ctx.stroke();
+    // núcleo que late más rápido cuanta menos vida le queda
+    const frac = b.hp / b.maxHp;
+    const pulse = 0.5 + 0.5 * Math.sin(performance.now() / 1000 * (4 + (1 - frac) * 12));
+    ctx.strokeStyle = `rgba(255,60,60,${0.5 + 0.5 * pulse})`;
+    ctx.shadowColor = '#f22';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 14 + pulse * 6, 0, Math.PI * 2); ctx.stroke();
     ctx.restore();
   }
 
@@ -424,6 +735,24 @@
     ctx.moveTo(-20, 0); ctx.lineTo(-10, -6); ctx.lineTo(10, -6); ctx.lineTo(20, 0);
     ctx.moveTo(-6, -6); ctx.lineTo(-4, -12); ctx.lineTo(4, -12); ctx.lineTo(6, -6);
     ctx.stroke();
+    ctx.restore();
+  }
+
+  // Hexágono con letra: cápsulas de potenciador e iconos del HUD
+  function drawHex(x, y, r, type) {
+    const p = POWERUPS[type];
+    ctx.save();
+    ctx.strokeStyle = p.color;
+    ctx.shadowColor = p.color;
+    ctx.beginPath();
+    for (let i = 0; i < 6; i++) {
+      const a = Math.PI / 6 + i * Math.PI / 3;
+      i ? ctx.lineTo(x + Math.cos(a) * r, y + Math.sin(a) * r) : ctx.moveTo(x + Math.cos(a) * r, y + Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.textBaseline = 'middle';
+    text(p.letter, x, y + 1, Math.round(r * 1.2), 'center', p.color);
     ctx.restore();
   }
 
@@ -451,18 +780,42 @@
     rocks.forEach(drawRock);
 
     if (state !== 'title') {
+      if (boss) drawBoss(boss);
       if (ufo) drawUfo(ufo);
+
+      if (state !== 'gameover') {
+        powerups.forEach(p => {
+          if (p.life < 3 && Math.floor(p.life * 8) % 2) return; // parpadea antes de desaparecer
+          drawHex(p.x, p.y, p.r, p.type);
+        });
+      }
 
       ctx.fillStyle = '#fff';
       bullets.forEach(b => { ctx.beginPath(); ctx.arc(b.x, b.y, 2, 0, Math.PI * 2); ctx.fill(); });
       ctx.fillStyle = '#f6c';
-      ufoBullets.forEach(b => { ctx.beginPath(); ctx.arc(b.x, b.y, 2.2, 0, Math.PI * 2); ctx.fill(); });
+      ufoBullets.forEach(b => { ctx.beginPath(); ctx.arc(b.x, b.y, b.r + 0.2, 0, Math.PI * 2); ctx.fill(); });
 
       if (ship && ship.alive && state !== 'gameover') {
         const blink = ship.invuln > 0 && Math.floor(ship.invuln * 10) % 2 === 0;
         if (!blink) { ctx.strokeStyle = '#9cf'; drawShip(ship.x, ship.y, ship.a, 1, ship.thrusting && state === 'playing'); }
+        if (ship.shield > 0 && !(ship.shield < 3 && Math.floor(ship.shield * 8) % 2)) {
+          ctx.save();
+          ctx.strokeStyle = `rgba(80,255,255,${0.55 + 0.3 * Math.sin(performance.now() / 150)})`;
+          ctx.shadowColor = '#4ff';
+          ctx.beginPath(); ctx.arc(ship.x, ship.y, SHIP_SIZE * 1.6, 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
       }
     }
+
+    shockwaves.forEach(s => {
+      const k = s.t / s.dur;
+      ctx.save();
+      ctx.globalAlpha = 1 - k;
+      ctx.strokeStyle = s.color; ctx.shadowColor = s.color; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.max * k, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    });
 
     particles.forEach(p => {
       const alpha = Math.max(0, p.life / p.max);
@@ -487,7 +840,8 @@
       text('ROCAS ESPACIALES', W / 2, 200, 52);
       text('← → girar   ↑ propulsar   ESPACIO disparar', W / 2, 290, 16, 'center', '#aaa');
       text('SHIFT / ↓ hiperespacio   P pausa   M silencio', W / 2, 318, 16, 'center', '#aaa');
-      if (Math.floor(performance.now() / 500) % 2) text('PULSA ENTER PARA EMPEZAR', W / 2, 400, 22, 'center', '#9cf');
+      text('Potenciadores:  E escudo   T triple   R rápido   B bomba', W / 2, 346, 16, 'center', '#aaa');
+      if (Math.floor(performance.now() / 500) % 2) text('PULSA ENTER PARA EMPEZAR', W / 2, 420, 22, 'center', '#9cf');
       text(`RÉCORD ${best}`, W / 2, 560, 16, 'center', '#888');
       return;
     }
@@ -499,6 +853,40 @@
     for (let i = 0; i < Math.min(lives, 10); i++) drawShip(30 + i * 22, 62, -Math.PI / 2, 0.7);
     if (audio.muted) text('🔇', W - 20, 56, 14, 'right');
 
+    // Combo: multiplicador y barra que se vacía
+    if (combo >= 2 && state !== 'gameover') {
+      const m = comboMult();
+      const col = ['#fff', '#fff', '#9cf', '#4f8', '#ff4', '#f6c'][m];
+      text(`COMBO ${combo}  x${m}`, 20, 98, 14, 'left', col);
+      ctx.fillStyle = col;
+      ctx.fillRect(20, 104, 120 * Math.max(0, comboTimer) / COMBO_WINDOW, 3);
+    }
+
+    // Potenciadores activos con su tiempo restante
+    if (ship && ship.alive && state !== 'gameover') {
+      let ix = 0;
+      [['escudo', ship.shield, SHIELD_TIME], ['triple', ship.triple, TRIPLE_TIME], ['rapido', ship.rapid, RAPID_TIME]]
+        .forEach(([type, t, max]) => {
+          if (t <= 0) return;
+          const x = 30 + ix * 34;
+          ctx.lineWidth = 1.4;
+          drawHex(x, 130, 11, type);
+          ctx.fillStyle = POWERUPS[type].color;
+          ctx.fillRect(x - 11, 146, 22 * t / max, 2);
+          ix++;
+        });
+    }
+
+    // Barra de vida del jefe
+    if (boss) {
+      const bw = 300, bx = W / 2 - bw / 2;
+      text('ROCA NODRIZA', W / 2, 54, 14, 'center', '#f84');
+      ctx.strokeStyle = '#f84'; ctx.lineWidth = 1;
+      ctx.strokeRect(bx, 61, bw, 8);
+      ctx.fillStyle = '#f84';
+      ctx.fillRect(bx + 1, 62, (bw - 2) * Math.max(0, boss.hp) / boss.maxHp, 6);
+    }
+
     if (state === 'paused') {
       ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(0, 0, W, H);
       text('PAUSA', W / 2, H / 2, 44);
@@ -509,14 +897,20 @@
       text(`PUNTUACIÓN ${score}`, W / 2, H / 2 + 24, 20, 'center', '#9cf');
       if (Math.floor(performance.now() / 500) % 2) text('ENTER para jugar de nuevo', W / 2, H / 2 + 70, 18, 'center', '#aaa');
     }
-    if (state === 'playing' && rocks.length === 0 && !ufo && levelTimer > 0) {
-      text(`NIVEL ${level + 1}`, W / 2, H / 2, 36, 'center', '#9cf');
+    if (state === 'playing' && rocks.length === 0 && !ufo && !boss && levelTimer > 0) {
+      if ((level + 1) % BOSS_EVERY === 0) {
+        if (Math.floor(performance.now() / 250) % 2) text('¡ALERTA!', W / 2, H / 2 - 40, 40, 'center', '#f44');
+        text(`NIVEL ${level + 1}`, W / 2, H / 2 + 4, 36, 'center', '#f84');
+      } else {
+        text(`NIVEL ${level + 1}`, W / 2, H / 2, 36, 'center', '#9cf');
+      }
     }
   }
 
   // ===== Bucle principal =====
   // Rocas de fondo para la pantalla de título
   level = 1; ship = newShip(); bullets = []; particles = []; ufoBullets = []; ufo = null;
+  powerups = []; shockwaves = []; blasts = []; boss = null;
   rocks = []; for (let i = 0; i < 6; i++) rocks.push(makeRock(Math.ceil(rand(0, 3)), rand(0, W), rand(0, H)));
 
   let last = performance.now();
