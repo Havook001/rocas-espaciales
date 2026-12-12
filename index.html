@@ -7,7 +7,7 @@
 <meta name="claude:search" content="Juego arcade de disparos espaciales en un lienzo de 800x600. Pilotas una nave vectorial con inercia, destruyes rocas que se parten en pedazos más pequeños y esquivas platillos enemigos. Gráficos de líneas brillantes sobre fondo negro estrellado, con sonido sintetizado. Estilo clásico de shooter de asteroides.">
 
 <style>
-  html, body { margin: 0; height: 100%; background: #273c91; }
+  html, body { margin: 0; height: 100%; background: #000000; }
   body { display: flex; align-items: center; justify-content: center; font-family: "Courier New", monospace; }
   canvas { width: 800px; height: 600px; background: #974343; border: 1px solid #222; display: block; image-rendering: pixelated; }
 </style>
@@ -181,7 +181,7 @@
   function splitRock(i) {
     const rk = rocks[i];
     rocks.splice(i, 1);
-    explode(rk.x, rk.y, 6 + rk.size * 5);
+    explode(rk.x, rk.y, 6 + rk.size * 5, ROCK_COLORS[rk.size].stroke);
     audio.boom(rk.size);
     if (rk.size > 1) for (let k = 0; k < 2; k++) rocks.push(makeRock(rk.size - 1, rk.x, rk.y));
   }
@@ -388,8 +388,19 @@
     ctx.restore();
   }
 
+  // Colores neón por tamaño: grandes marrón, medianos y chicos morado
+  const ROCK_COLORS = {
+    3: { stroke: '#e0863a', glow: '#ff8c1a' },
+    2: { stroke: '#c266ff', glow: '#a020ff' },
+    1: { stroke: '#c266ff', glow: '#a020ff' },
+  };
+
   function drawRock(r) {
     ctx.save();
+    const c = ROCK_COLORS[r.size];
+    ctx.strokeStyle = c.stroke;
+    ctx.shadowColor = c.glow;
+    ctx.shadowBlur = 10;
     ctx.translate(r.x, r.y); ctx.rotate(r.a);
     ctx.beginPath();
     const n = r.shape.length;
